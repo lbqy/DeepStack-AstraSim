@@ -1,11 +1,13 @@
 import logging
 log = logging.getLogger(__name__) 
 import math
+from mosaic.cosim.capture import record_overlap_boundary
 
 def get_comp_comm_e2e_time(compute_time:float, network_hop_latency:float, network_link_time:float, waves, overlap:bool):
     
     log.info("waves before ceiling: %s", waves)
     waves = math.ceil(waves)
+    record_overlap_boundary(compute_time, network_hop_latency, network_link_time, waves, overlap)
     log.info("waves after ceiling: %s", waves)
 
     log.info("compute_time: %s, network_hop_latency: %s, network_link_time: %s", compute_time, network_hop_latency, network_link_time)

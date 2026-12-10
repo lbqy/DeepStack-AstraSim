@@ -45,15 +45,26 @@ def _encode(stream, message):
 
 
 def rank_nodes(events, ranks, rank):
-    """Expand serial stages. Sends/receives of the same exchange share parents."""
-    parents = []
+    """Map stage dependencies to the local ET nodes that complete each stage."""
+    completed_by = {}
+    previous = []
     next_id = 1
     tag = 0
-    for stage in events:
+    for index, stage in enumerate(events, 1):
+        stage_id = stage.get("id", index)
+        if stage_id in completed_by:
+            raise ValueError(f"Duplicate stage id {stage_id}")
+        parents = previous
+        if "deps" in stage:
+            unknown = [dep for dep in stage["deps"] if dep not in completed_by]
+            if unknown:
+                raise ValueError(f"Stage {stage_id} depends on unknown or later stages {unknown}")
+            parents = list(dict.fromkeys(node_id for dep in stage["deps"] for node_id in completed_by[dep]))
         kind = stage["kind"]
         name = stage["name"]
         operations = []
-        audit = {}
+        audit = {key: stage[key] for key in ("wave_index", "wave_count", "bytes_per_destination")
+                 if key in stage}
         if kind == "compute":
             ns = math.ceil(stage["duration_s"] * 1e9)
             if stage["duration_s"] < 0:
@@ -89,10 +100,10 @@ def rank_nodes(events, ranks, rank):
                 node.attr.add(name=key, **{field: value})
             children.append(next_id)
             next_id += 1
-            yield node, {"rank": rank, "id": node.id, "name": name, "kind": kind,
+            yield node, {"rank": rank, "id": node.id, "stage_id": stage_id, "name": name, "kind": kind,
                          "node_type": node_type, "deps": parents, **attributes, **audit}
-        if children:
-            parents = children
+        previous = children or parents
+        completed_by[stage_id] = previous
 
 
 def write_traces(events, ranks, output):

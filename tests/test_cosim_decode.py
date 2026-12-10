@@ -12,7 +12,7 @@ from mosaic.cosim.decode import configuration, _run_stage, build_decode, make_me
     {"rows": 3, "cols": 2}, {"rows": 4, "cols": 4},
     {"model": "moe"}, {"batch_size": 0}, {"kv_length": 131073},
     {"bandwidth_gbyteps": 0}, {"latency_ns": -1}, {"dram": "quarter"},
-    {"tp": 4}, {"rows": True},
+    {"tp": 4}, {"rows": True}, {"overlap": True}, {"overlap": "arbitrary"},
 ])
 def test_unsupported_configuration_is_rejected_before_loading_reference_model(config):
     with pytest.raises(ValueError):
@@ -118,3 +118,98 @@ def test_dram_connectivity_preserves_physical_capacity():
     assert half.ddr_capacity == full.ddr_capacity == default.ddr_capacity
     assert half.dram_active_layers == max(1, int(default.dram_layers_per_cluster) // 2)
     assert full.dram_active_layers == default.dram_layers_per_cluster
+
+
+def test_wave_layout_requires_complete_rank_preserving_output_tiles():
+    from mosaic.cosim.decode import _projection_wave_bytes
+
+    layout = dict(rows=2, columns=4096, tile_rows=2, tile_columns=256,
+                  element_bytes=2, sm_count=8, ranks=8)
+    collective = {"kind": "reduce_scatter", "bytes": 16384}
+    assert _projection_wave_bytes(layout, collective, 2) == ([8192, 8192], "rank_balanced_output_tiles")
+    # A scalar reduction is indivisible; a count of waves is not sufficient.
+    assert _projection_wave_bytes(None, {"kind": "all_reduce", "bytes": 2}, 8)[0] == []
+    assert _projection_wave_bytes(layout | {"rows": 1}, collective, 2)[1] == "requires_one_unpadded_row_tile"
+    assert _projection_wave_bytes(layout | {"sm_count": 2}, collective, 8)[1] == "wave_cannot_complete_all_destinations"
+    assert _projection_wave_bytes(layout, collective, 3)[1] == "producer_wave_count_differs"
+
+
+def _assert_output_slices_preserve_every_destination(events, rows, columns, ranks):
+    waves = [event for event in events if event["kind"] == "reduce_scatter"]
+    covered_columns = []
+    destination_columns = columns // ranks
+    for wave in waves:
+        ranges = wave["output_column_ranges"]
+        covered_columns.extend(column for start, end in ranges for column in range(start, end))
+        for rank in range(ranks):
+            left, right = rank * destination_columns, (rank + 1) * destination_columns
+            produced = rows * sum(max(0, min(right, end) - max(left, start)) for start, end in ranges)
+            assert produced * wave["element_bytes"] == wave["bytes_per_destination"]
+        assert wave["rank_output_layout"] == "rows_by_hidden_column_shard"
+        assert wave["bytes_per_destination"] * ranks == wave["bytes"]
+    assert sorted(covered_columns) == list(range(columns))
+
+
+@pytest.mark.parametrize("batch", [2, 8])
+def test_real_decode_wave_dag_preserves_work_and_causal_dependencies(batch):
+    serial = build_decode({"batch_size": batch})
+    overlapped = build_decode({"batch_size": batch, "overlap": "waves"})
+    assert serial["status"] == overlapped["status"] == "OK"
+    assert overlapped["serial_baseline_s"] == pytest.approx(serial["baseline_s"], rel=1e-10)
+    assert overlapped["overlap_summary"]["applied_stages"] == 32
+    assert overlapped["overlap_summary"]["wave_collectives"] == 64
+    assert len(overlapped["events"]) == 704
+    serial_compute = sum(event["duration_s"] for event in serial["events"] if event["kind"] == "compute")
+    wave_compute = sum(event["duration_s"] for event in overlapped["events"] if event["kind"] == "compute")
+    assert wave_compute == pytest.approx(serial_compute, rel=1e-10)
+    for kind in ("all_reduce", "reduce_scatter"):
+        assert sum(e["bytes"] for e in serial["events"] if e["kind"] == kind) == sum(
+            e["bytes"] for e in overlapped["events"] if e["kind"] == kind)
+    events = overlapped["events"]
+    by_name = {event["name"]: event for event in events}
+    prefix = "layer000/ffn/down_projection/"
+    c0, n0, c1, n1 = [by_name[prefix + suffix] for suffix in (
+        "wave0/compute", "wave0/reduce_scatter", "wave1/compute", "wave1/reduce_scatter")]
+    assert n0["deps"] == [c0["id"]]
+    assert c1["deps"] == [c0["id"]]  # It can execute while the first wave communicates.
+    assert set(n1["deps"]) == {c1["id"], n0["id"]}
+    assert by_name["layer000/ffn_residual/add"]["deps"] == [n1["id"]]
+    _assert_output_slices_preserve_every_destination([n0, n1], batch, 4096, 8)
+    for event in events:
+        assert all(0 < dep < event["id"] for dep in event["deps"])
+    # The last sink must join every earlier compute and communication event.
+    by_id = {event["id"]: event for event in events}
+    visited, pending = set(), [events[-1]["id"]]
+    while pending:
+        event_id = pending.pop()
+        if event_id not in visited:
+            visited.add(event_id)
+            pending.extend(by_id[event_id]["deps"])
+    assert visited == set(by_id)
+
+
+def test_overlap_baseline_is_the_original_deepstack_formula():
+    from mosaic.dse_space.dse_framework_multi_process_v4_decode_dump_stats import modeling_decode
+    from mosaic.llm_arch import Llama3_8b
+    from mosaic.parallelism import ParallelScheme
+    from mosaic.utils import Modeling_Granularity
+
+    result = build_decode({"batch_size": 8, "overlap": "waves"})
+    parallel = ParallelScheme(tp=8)
+    times, _, _ = modeling_decode(
+        model_arch=Llama3_8b(), bs=8, seq=1, cached_kv_list=[2048],
+        moe_parallel=parallel, non_moe_parallel=parallel,
+        single_chip=make_reference_chip("default"), noc_hierarchy=make_mesh(2, 4, 100.0, 10.0),
+        granularity=Modeling_Granularity("coarse", True, False, False),
+        routing_array=None, tp_transform_moe="none",
+    )
+    assert result["baseline_s"] == pytest.approx(times[0][-1], rel=1e-10)
+
+
+def test_single_wave_decode_does_not_claim_overlap():
+    result = build_decode({"overlap": "waves"})
+    assert result["overlap_summary"]["applied_stages"] == 0
+    assert result["baseline_s"] == pytest.approx(result["serial_baseline_s"])
+    assert len(result["events"]) == 640
+    assert all(event["deps"] == ([event["id"] - 1] if event["id"] > 1 else [])
+               for event in result["events"])

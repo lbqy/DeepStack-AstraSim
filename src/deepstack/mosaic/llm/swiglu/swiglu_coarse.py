@@ -20,6 +20,7 @@ from mosaic.collectives import all_reduce_wrapper
 from mosaic.collectives import reduce_scatter_wrapper
 from mosaic.utils import get_comp_comm_e2e_time
 from mosaic.cost.op_perf_stats import OpPerfStats
+from mosaic.cosim.capture import record_projection_layout
 
 
 def swiglu_coarse_stage1(bs:int, seq:int, hidden:int, up_hidden:int, parallel:ParallelScheme, swiglu_bytes:OpBytes, granularity:Modeling_Granularity, single_chip:Arch, noc_hierarchy:Hierarchy, stats:"OpPerfStats | None" = None):
@@ -314,6 +315,8 @@ def swiglu_coarse_stage3(bs:int, seq:int, hidden:int, up_hidden:int, parallel:Pa
 
     grids = [shard_bs * shard_seq / tiling_config[0], hidden / tiling_config[1]]
     waves = np.prod(grids) / single_chip.sm_count
+    record_projection_layout(shard_bs * shard_seq, hidden, tiling_config[0],
+                             tiling_config[1], out_bytes, single_chip.sm_count, parallel.tp)
     e2e_time = get_comp_comm_e2e_time(compute_time=time_stage3, network_hop_latency=all_reduce_hop, network_link_time=all_reduce_ext_max, waves=waves, overlap=granularity.get_comp_comm_overlap())
     log.info("swiglu stage 3 comp+comm e2e time: %s s", e2e_time)
     if stats is not None:

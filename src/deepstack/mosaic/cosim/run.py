@@ -16,7 +16,7 @@ def write_json(path, obj):
     path.write_text(json.dumps(obj, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
-def run_astra(config, events, output, binary):
+def run_astra(config, events, output, binary, *, record_activity=False):
     from .trace import DATASET_SPLITS, write_traces
 
     ranks = config["rows"] * config["cols"]
@@ -38,10 +38,14 @@ def run_astra(config, events, output, binary):
     args = [str(exe), f"--workload-configuration={prefix}", "--system-configuration=system.json",
             "--network-configuration=mesh.json", "--remote-memory-configuration=memory.json",
             "--result-file=astra.json", "--logging-folder=log"]
+    if record_activity:
+        args.append("--activity-file=activity.json")
     with (output / "astra.log").open("w") as log:
         proc = subprocess.run(args, cwd=output, stdout=log, stderr=subprocess.STDOUT)
     if proc.returncode:
         raise RuntimeError(f"ASTRA exited with code {proc.returncode}. See {output / 'astra.log'}")
+    if record_activity and not (output / "activity.json").is_file():
+        raise RuntimeError("Missing ASTRA activity. Rebuild the runner with integrations/astra/build.sh")
     return json.loads((output / "astra.json").read_text())
 
 

@@ -20,6 +20,7 @@ from mosaic.cost.energy_record import EnergyRecord
 from mosaic.collectives import all_reduce_wrapper
 from mosaic.utils import get_comp_comm_e2e_time
 from mosaic.cost.op_perf_stats import OpPerfStats
+from mosaic.cosim.capture import record_reduction_layout
 
 def rms_norm_coarse_stage1(bs:int, seq:int, hidden:int, parallel:ParallelScheme, rms_norm_bytes:OpBytes, granularity:Modeling_Granularity, single_chip:Arch, noc_hierarchy:Hierarchy, stats:"OpPerfStats | None" = None):
     # Step 1 mean(x^2, last_dim), [bs/dp, seq/sp, hidden/tp]
@@ -112,6 +113,12 @@ def rms_norm_coarse_stage1(bs:int, seq:int, hidden:int, parallel:ParallelScheme,
             stats.append_traffic(all_reduce_traffic, hop_time_s=all_reduce_hop, link_time_s=all_reduce_ext_max)
 
         waves = np.prod(grids) / single_chip.sm_count
+        # Each reduction TB produces complete token scalars. Only the decode
+        # layout (one sequence position) has a contiguous row range here; the
+        # hidden reduction itself must never be divided into communication waves.
+        if shard_seq == 1 and out_tb_shape[1] == 1:
+            record_reduction_layout(shard_bs, out_tb_shape[0], out_bytes,
+                                    single_chip.sm_count)
         e2e_time = get_comp_comm_e2e_time(compute_time=single_chip_time, network_hop_latency=all_reduce_hop, network_link_time=all_reduce_ext_max, waves=waves, overlap=granularity.get_comp_comm_overlap())
 
         log.info("rms_norm_coarse_stage1 e2e time: %s s", e2e_time)
