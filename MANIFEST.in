@@ -1,0 +1,8 @@
+include Project.md requirements.txt environment.yml
+include docs/experiments/decode-mesh.csv docs/experiments/decode-mesh.png
+include scripts/setup_cosim_env.sh
+include examples/cosim/*.json examples/cosim/*.py
+include integrations/astra/*.cc integrations/astra/*.hh integrations/astra/*.py
+include integrations/astra/*.sh integrations/astra/CMakeLists.txt integrations/astra/README.md
+include integrations/astra/LICENSE.astra-sim integrations/astra/configs/*.json
+global-exclude *.so *.so.license

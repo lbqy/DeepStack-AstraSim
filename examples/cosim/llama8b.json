@@ -1,0 +1,10 @@
+{
+  "model": "llama3_8b",
+  "rows": 2,
+  "cols": 4,
+  "batch_size": 1,
+  "kv_length": 2048,
+  "bandwidth_gbyteps": 100,
+  "latency_ns": 10,
+  "dram": "default"
+}

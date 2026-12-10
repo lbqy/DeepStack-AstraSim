@@ -8,7 +8,7 @@ version = "1.0.0"
 description = "Analytical modeling for GPU and 3D-stacked LLM inference"
 requires-python = ">=3.11,<3.12"
 dependencies = ["numpy", "pandas", "scipy", "torch", "networkx", "ijson", "plotly", "matplotlib", "PyYAML", "regex", "sympy", "seaborn", "tqdm"]
-license = "Apache-2.0 AND LicenseRef-DeepStack-AE-Binary-1.0"
+license = "Apache-2.0"
 license-files = ["LICENSE", "LICENSING.md", "LICENSES/*.txt", "NOTICE", "THIRD_PARTY_NOTICES.md"]
 
 [tool.setuptools.package-dir]
@@ -22,8 +22,14 @@ include = ["mosaic*", "bank_oracle*", "tilesight*"]
 exclude = ["*.tests", "*.tests.*"]
 
 [tool.setuptools.package-data]
-mosaic = ["arch/*.so", "arch/*.so.license", "cost/*.so", "cost/*.so.license", "noc/*.so", "noc/*.so.license", "data/**/*.npz", "data/**/*.json"]
+mosaic = ["cosim/*.desc", "data/**/*.npz", "data/**/*.json"]
 bank_oracle = ["visualization/*.html", "visualization/artifacts/*.html"]
+
+[tool.setuptools.exclude-package-data]
+"*" = ["*.so", "*.so.license"]
+
+[project.optional-dependencies]
+cosim = ["protobuf>=4.25"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
