@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "MeshTopology.hh"
 #include <astra-network-analytical/congestion_aware/Chunk.h>
+#include <astra-network-analytical/congestion_aware/Link.h>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -28,20 +29,24 @@ static void require(bool condition, const char* message) {
     }
 }
 
-static void scenario(std::vector<std::pair<int, int>> flows,
-                     std::vector<uint64_t> expected) {
+static std::vector<LinkActivity> scenario(std::vector<std::pair<int, int>> flows,
+                                          std::vector<uint64_t> expected,
+                                          uint64_t bytes = 1000) {
     auto queue = std::make_shared<EventQueue>();
     Topology::set_event_queue(queue);
     MeshTopology mesh(2, 4, 50.0, 5.0);
+    std::vector<LinkActivity> activities;
+    Link::set_activity_observer([&](const LinkActivity& event) { activities.push_back(event); });
     std::vector<Arrival> results(flows.size());
     for (size_t i = 0; i < flows.size(); ++i) {
         results[i].queue = queue;
-        mesh.send(std::make_unique<Chunk>(1000, mesh.route(flows[i].first, flows[i].second),
+        mesh.send(std::make_unique<Chunk>(bytes, mesh.route(flows[i].first, flows[i].second),
                                           arrived, &results[i]));
     }
     while (!queue->finished()) {
         queue->proceed();
     }
+    Link::set_activity_observer({});
     for (size_t i = 0; i < flows.size(); ++i) {
         require(results[i].callbacks == 1, "Chunk must complete exactly once");
         if (results[i].time != expected[i]) {
@@ -50,6 +55,21 @@ static void scenario(std::vector<std::pair<int, int>> flows,
                                      std::to_string(results[i].time));
         }
     }
+    size_t expected_hops = 0;
+    for (const auto& [src, dst] : flows) {
+        expected_hops += mesh.route(src, dst).size() - 1;
+    }
+    require(activities.size() == expected_hops, "Every physical hop must be recorded exactly once");
+    for (const auto& event : activities) {
+        require(event.bytes == bytes, "Activity payload must equal the actual chunk");
+        require(event.enqueue_ns <= event.start_ns, "Queue entry cannot follow transmission start");
+        require(event.start_ns <= event.serialization_end_ns && event.serialization_end_ns <= event.arrival_ns,
+                "Queue, serialization and propagation ordering must be valid");
+        require(event.ideal_latency_ns == 5.0, "Activity must preserve exact propagation input");
+        require(std::abs(event.ideal_serialization_ns - bytes / 50.0) < 1e-12,
+                "Activity must preserve serialization before integer truncation");
+    }
+    return activities;
 }
 
 int main() {
@@ -79,10 +99,23 @@ int main() {
         fixed_route.push_back(device->get_id());
     }
     require(fixed_route == std::vector<int>({0, 4, 5, 6, 7}), "Row-first fixed path mismatch");
-    scenario({{0, 1}}, {25});
-    scenario({{0, 3}}, {75});
-    scenario({{0, 1}, {0, 1}}, {25, 45});
+    const auto direct = scenario({{0, 1}}, {25});
+    require(direct[0].link_src == 0 && direct[0].link_dst == 1 && direct[0].start_ns == 0 &&
+            direct[0].serialization_end_ns == 20 && direct[0].arrival_ns == 25,
+            "Single-link activity must distinguish busy time and propagation");
+    const auto hops = scenario({{0, 3}}, {75});
+    for (size_t i = 0; i < hops.size(); ++i) {
+        require(hops[i].src_rank == 0 && hops[i].dst_rank == 3 && hops[i].enqueue_ns == i * 25,
+                "Multi-hop records must preserve original endpoints and per-hop enqueue time");
+    }
+    const auto shared = scenario({{0, 1}, {0, 1}}, {25, 45});
+    require(shared[1].enqueue_ns == 0 && shared[1].start_ns == 20 && shared[1].serialization_end_ns == 40,
+            "Shared-link activity must expose FIFO waiting separately from busy time");
     scenario({{0, 1}, {1, 0}}, {25, 25});
     scenario({{0, 1}, {4, 5}}, {25, 25});
+    const auto tiny = scenario({{0, 1}, {0, 1}}, {5, 5}, 1);
+    require(tiny[0].serialization_end_ns == tiny[0].start_ns &&
+            tiny[1].serialization_end_ns == tiny[1].start_ns && tiny[0].ideal_serialization_ns > 0,
+            "Sub-nanosecond serialization must remain visible without changing backend truncation");
     std::cout << "Row-first mesh routes, hop latency, FIFO contention, duplex and disjoint paths passed\n";
 }

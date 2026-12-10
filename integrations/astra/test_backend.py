@@ -61,8 +61,9 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     Node, Metadata = message_types()
     results = {}
+    activities = {}
 
-    def run(name, traces, *, bandwidth=50.0, latency=5.0, failure=False):
+    def run(name, traces, *, bandwidth=50.0, latency=5.0, failure=False, activity=False):
         directory = args.output / name
         directory.mkdir(exist_ok=True)
         for rank, nodes in enumerate(traces):
@@ -81,6 +82,8 @@ def main():
                    f"--network-configuration={directory.resolve()}/mesh.json",
                    f"--result-file={directory.resolve()}/result.json",
                    f"--logging-folder={directory.resolve()}/log"]
+        if activity:
+            command.append(f"--activity-file={directory.resolve()}/activity.json")
         process = subprocess.run(command, text=True, capture_output=True, timeout=90)
         (directory / "stdout.txt").write_text(process.stdout)
         (directory / "stderr.txt").write_text(process.stderr)
@@ -91,23 +94,38 @@ def main():
             raise RuntimeError(f"{name} failed ({process.returncode}): {process.stderr[-3000:]}")
         result = json.loads((directory / "result.json").read_text())
         results[name] = result
+        if activity:
+            detail = json.loads((directory / "activity.json").read_text())
+            assert detail["schema_version"] == 1 and detail["time_unit"] == "ns"
+            assert detail["makespan_ns"] == result["makespan_ns"]
+            assert len(detail["nodes"]) == sum(len(nodes) for nodes in traces)
+            assert max(node["end_ns"] for node in detail["nodes"]) == result["makespan_ns"]
+            assert sum(link["bytes"] for link in detail["links"]) == result["mesh_link_bytes"]
+            for link in detail["links"]:
+                assert link["enqueue_ns"] <= link["start_ns"] <= link["serialization_end_ns"] <= link["arrival_ns"]
+                assert link["serialization_end_ns"] - link["start_ns"] == int(link["ideal_serialization_ns"])
+                assert link["arrival_ns"] - link["start_ns"] == int(link["ideal_serialization_ns"] + link["ideal_latency_ns"])
+            activities[name] = detail
         return result
 
     precise = run("nanoseconds", [[compute(Node, 1, 125 + rank),
-                                   compute(Node, 2, 375, [1])] for rank in range(4)])
+                                   compute(Node, 2, 375, [1])] for rank in range(4)], activity=True)
     assert [r["finish_ns"] for r in precise["ranks"]] == [500, 501, 502, 503]
     assert precise["mesh_link_bytes"] == 0
+    assert activities["nanoseconds"]["links"] == []
+    assert all(rank["overlap_ns"] == rank["communication_busy_ns"] == rank["idle_ns"] == 0
+               for rank in precise["ranks"])
 
     # Exceed Chakra's global 16384-node cache and require each dependency to resolve.
     cached = run("cache_eviction", [[compute(Node, i + 1, 1, [i] if i else [])
-                                     for i in range(17000)]])
+                                     for i in range(17000)]], activity=True)
     assert cached["makespan_ns"] == 17000
 
     for label, kind, size, expected_sent in [("allreduce", 0, 4096, 24576),
                                              ("allgather", 2, 1024, 12288),
                                              ("reducescatter", 7, 4096, 12288)]:
         traces = [[collective(Node, 1, kind, size)] for _ in range(4)]
-        communication = run(label, traces)
+        communication = run(label, traces, activity=True)
         assert communication["sent_bytes"] == expected_sent, (label, communication)
         # Row-major ring 0->1->2->3->0 traverses 1+2+1+2 mesh links.
         assert communication["mesh_link_bytes"] == expected_sent * 3 // 2
@@ -116,6 +134,11 @@ def main():
                compute(Node, 3, 375, [2])] for _ in range(4)]
     chain = run("compute_comm_compute", traces)
     assert chain["makespan_ns"] == results["allreduce"]["makespan_ns"] + 500
+    detailed_chain = run("compute_comm_compute_activity", traces, activity=True)
+    assert detailed_chain == chain, "Enabling diagnostics must not change simulation results"
+    for rank in detailed_chain["ranks"]:
+        assert rank["compute_busy_ns"] == 500 and rank["overlap_ns"] == rank["idle_ns"] == 0
+        assert rank["exposed_communication_ns"] == rank["communication_busy_ns"]
     faster = run("double_bandwidth", traces, bandwidth=100.0)
     slower = run("double_latency", traces, latency=10.0)
     assert faster["makespan_ns"] <= chain["makespan_ns"] <= slower["makespan_ns"]
@@ -123,12 +146,18 @@ def main():
     assert repeated["makespan_ns"] == chain["makespan_ns"]
     assert repeated["mesh_link_bytes"] == chain["mesh_link_bytes"]
     overlap = run("compute_comm_overlap", [[compute(Node, 1, 10000),
-                                            collective(Node, 2, 0, 4096)] for _ in range(4)])
+                                            collective(Node, 2, 0, 4096)] for _ in range(4)], activity=True)
     assert overlap["makespan_ns"] == max(10000, results["allreduce"]["makespan_ns"])
+    for rank in overlap["ranks"]:
+        assert rank["compute_busy_ns"] == 10000
+        assert rank["overlap_ns"] == rank["communication_busy_ns"]
+        assert rank["exposed_communication_ns"] == rank["idle_ns"] == 0
 
-    tiny = run("padded_scalar", [[collective(Node, 1, 0, 32)] for _ in range(8)])
+    tiny = run("padded_scalar", [[collective(Node, 1, 0, 32)] for _ in range(8)], activity=True)
     assert tiny["sent_bytes"] == 2 * 7 * 32
     assert tiny["makespan_ns"] > 0
+    assert all(link["serialization_end_ns"] == link["start_ns"] and link["ideal_serialization_ns"] > 0
+               for link in activities["padded_scalar"]["links"])
     run("unpadded_scalar_rejected", [[collective(Node, 1, 0, 2)] for _ in range(8)], failure=True)
     run("incomplete_graph_rejected", [[compute(Node, 1, 100), compute(Node, 2, 100, [3]),
                                        compute(Node, 3, 100, [2])]], failure=True)

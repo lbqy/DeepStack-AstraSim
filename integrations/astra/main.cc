@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Adapted from ASTRA-sim's analytical frontend; see LICENSE.astra-sim.
 #include "MeshTopology.hh"
+#include "ActivityRecorder.hh"
+#include "TimelineStats.hh"
 
 #include "astra-sim/common/Logging.hh"
 #include "astra-sim/system/Sys.hh"
@@ -68,7 +70,9 @@ static size_t count_trace_nodes(const std::string& filename) {
 int main(int argc, char* argv[]) {
     auto args = CmdLineParser(argv[0]);
     args.get_options().add_options()("result-file", "Machine-readable result JSON",
-                                    cxxopts::value<std::string>());
+                                    cxxopts::value<std::string>())
+                                   ("activity-file", "Optional full node/link activity JSON",
+                                    cxxopts::value<std::string>()->default_value(""));
     args.parse(argc, argv);
     std::ifstream network_input(args.get<std::string>("network-configuration"));
     nlohmann::json network;
@@ -99,6 +103,7 @@ int main(int argc, char* argv[]) {
         network.at("latency_ns").get<double>());
     CongestionAwareNetworkApi::set_event_queue(queue);
     CongestionAwareNetworkApi::set_topology(topology);
+    ActivityRecorder activity(args.get<std::string>("activity-file"), network);
     auto memory = std::make_unique<AnalyticalRemoteMemory>(
         args.get<std::string>("remote-memory-configuration"));
     std::vector<std::unique_ptr<RecordingNetworkApi>> apis;
@@ -124,6 +129,7 @@ int main(int argc, char* argv[]) {
     while (!queue->finished()) {
         queue->proceed();
     }
+    activity.begin_nodes();
     nlohmann::json result = {{"backend", "astra-analytical-mesh"},
                              {"astra_commit", "4ce9ecfe746a3ee5fe47559a11d91644d641fa7f"},
                              {"network", network},
@@ -146,9 +152,59 @@ int main(int argc, char* argv[]) {
         }
         const uint64_t compute = systems[rank]->workload->hw_resource->tics_gpu_ops;
         const uint64_t finish = apis[rank]->finish_ns;
+        TimeIntervals compute_intervals, communication_intervals;
+        std::vector<NodeId> ordered_nodes;
+        for (const auto& [node_id, stat] : node_statistics) {
+            if (stat.type == Statistics::OperatorStatistics::OperatorType::GPU) {
+                compute_intervals.emplace_back(stat.start_time, stat.end_time);
+            } else if (stat.type == Statistics::OperatorStatistics::OperatorType::COMM) {
+                communication_intervals.emplace_back(stat.start_time, stat.end_time);
+            }
+            if (activity.enabled()) {
+                ordered_nodes.push_back(node_id);
+            }
+        }
+        const auto timeline = timeline_stats(std::move(compute_intervals),
+                                              std::move(communication_intervals), finish);
+        std::sort(ordered_nodes.begin(), ordered_nodes.end(), [&](NodeId left, NodeId right) {
+            const auto lhs = node_statistics.at(left).start_time;
+            const auto rhs = node_statistics.at(right).start_time;
+            return lhs < rhs || (lhs == rhs && left < right);
+        });
+        for (NodeId node_id : ordered_nodes) {
+            const auto& stat = node_statistics.at(node_id);
+            const auto node = systems[rank]->workload->et_feeder->lookupNode(node_id);
+            const auto type = node->type();
+            const char* kind = "other";
+            switch (type) {
+                case ChakraProtoMsg::COMP_NODE: kind = "compute"; break;
+                case ChakraProtoMsg::COMM_COLL_NODE: kind = "collective"; break;
+                case ChakraProtoMsg::COMM_SEND_NODE: kind = "send"; break;
+                case ChakraProtoMsg::COMM_RECV_NODE: kind = "recv"; break;
+                default: break;
+            }
+            nlohmann::json item = {{"rank", rank}, {"node_id", node_id},
+                                   {"name", node->name()}, {"kind", kind},
+                                   {"node_type", static_cast<int>(type)},
+                                   {"start_ns", stat.start_time}, {"end_ns", stat.end_time}};
+            if (stat.comm_size) {
+                item["comm_bytes"] = *stat.comm_size;
+            }
+            if (type == ChakraProtoMsg::COMM_COLL_NODE) {
+                item["comm_type"] = node->comm_type<uint64_t>();
+            } else if (type == ChakraProtoMsg::COMM_SEND_NODE || type == ChakraProtoMsg::COMM_RECV_NODE) {
+                item["src_rank"] = node->comm_src<uint32_t>(rank);
+                item["dst_rank"] = node->comm_dst<uint32_t>(rank);
+            }
+            activity.record_node(item);
+        }
         result["ranks"].push_back({{"rank", rank}, {"finish_ns", finish},
                                   {"compute_ns", compute},
-                                  {"exposed_communication_ns", finish - compute},
+                                  {"compute_busy_ns", timeline.compute_busy_ns},
+                                  {"communication_busy_ns", timeline.communication_busy_ns},
+                                  {"overlap_ns", timeline.overlap_ns},
+                                  {"exposed_communication_ns", timeline.exposed_communication_ns},
+                                  {"idle_ns", timeline.idle_ns},
                                   {"sent_bytes", apis[rank]->sent_bytes},
                                   {"mesh_link_bytes", apis[rank]->mesh_link_bytes}});
         makespan = std::max(makespan, finish);
@@ -158,6 +214,7 @@ int main(int argc, char* argv[]) {
     result["makespan_ns"] = makespan;
     result["sent_bytes"] = total_sent_bytes;
     result["mesh_link_bytes"] = total_mesh_link_bytes;
+    activity.finish(makespan, total_mesh_link_bytes);
     std::ofstream output(result_file);
     if (!output) {
         throw std::runtime_error("Cannot open result file: " + result_file);

@@ -10,7 +10,7 @@ add_subdirectory("${ASTRA_SOURCE}" upstream-astra)
 add_subdirectory("${ASTRA_SOURCE}/extern/network_backend/analytical" upstream-network)
 set(FRONTEND "${ASTRA_SOURCE}/astra-sim/network_frontend/analytical")
 file(GLOB FRONTEND_COMMON "${FRONTEND}/common/*.cc")
-add_executable(deepstack_astra_mesh main.cc MeshTopology.cc ${FRONTEND_COMMON}
+add_executable(deepstack_astra_mesh main.cc MeshTopology.cc ActivityRecorder.cc ${FRONTEND_COMMON}
     "${FRONTEND}/congestion_aware/CongestionAwareNetworkApi.cc")
 target_include_directories(deepstack_astra_mesh PRIVATE
     "${FRONTEND}/include" "${ASTRA_SOURCE}/extern" "${ASTRA_SOURCE}/extern/helper")
@@ -28,3 +28,5 @@ enable_testing()
 add_executable(mesh_network_test test_mesh.cc MeshTopology.cc)
 target_link_libraries(mesh_network_test PRIVATE Analytical_Congestion_Aware)
 add_test(NAME mesh_network COMMAND mesh_network_test)
+add_executable(activity_stats_test test_activity_stats.cc)
+add_test(NAME activity_stats COMMAND activity_stats_test)

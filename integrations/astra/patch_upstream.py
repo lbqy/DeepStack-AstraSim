@@ -4,6 +4,7 @@
 from pathlib import Path
 import argparse
 import subprocess
+from patch_activity import patch_activity
 
 COMMIT = "4ce9ecfe746a3ee5fe47559a11d91644d641fa7f"
 
@@ -56,6 +57,7 @@ def main() -> None:
         throw std::runtime_error("Collective comm_size must be positive and padded for ring/four chunks");
     }
     // Record communication size for bandwidth calculation""")
+    patch_activity(source, patch)
 
 
 if __name__ == "__main__":
