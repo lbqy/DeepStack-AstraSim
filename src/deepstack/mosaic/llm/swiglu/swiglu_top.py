@@ -91,7 +91,9 @@ def get_swiglu_footprint(bs: int, seq: int, hidden: int, up_hidden: int, paralle
     dp_divisor = np.uint64(parallel.dp) if parallel.fsdp else np.uint64(1)
     w1_total = hidden_u * shard_up_hidden * weight_bytes_u
     w2_total = hidden_u * shard_up_hidden * weight_bytes_u
-    w3_total = shard_up_hidden * shard_hidden * weight_bytes_u
+    # The down projection computes [tokens, up_hidden/TP] @
+    # [up_hidden/TP, hidden]; reduce-scatter happens after this GEMM.
+    w3_total = shard_up_hidden * hidden_u * weight_bytes_u
     w1_weight = w1_total // dp_divisor
     w2_weight = w2_total // dp_divisor
     w3_weight = w3_total // dp_divisor

@@ -21,6 +21,7 @@ import logging
 log = logging.getLogger(__name__)
 
 from mosaic.parallelism import ParallelScheme
+from mosaic.cosim.capture import record_collective
 from numpy import uint64
 from mosaic.noc.traffic_matrix import TrafficMatrix
 from mosaic.noc.noc_topo import Hierarchy, make_mesh_or_torus, make_switch, TopoKind, PortSpread, get_extend_max_routes, get_extend_max_routes_with_traffic
@@ -389,6 +390,8 @@ def all_reduce_wrapper(all_reduce_op_bytes:OpBytes, parallel:ParallelScheme, noc
         total_all2all,
     )
 
+    record_collective("all_reduce", parallel, dim_to_process, bytes,
+                      best_algo, best_latency + best_link)
     return best_latency, best_link, best_traffic
 
     # methods: recursive doubling, ring, rabenseifner
