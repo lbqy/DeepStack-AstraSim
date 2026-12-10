@@ -3,8 +3,8 @@
 This fork models dense Llama decode on an array of 3D DRAM-stacked dies.
 DeepStack supplies the duration of local computation including DRAM service.
 ASTRA-sim executes the per-rank Chakra DAG and models contention on a row-first,
-two-dimensional mesh with independent directed links. The first experiment uses
-eight tensor-parallel ranks, serial operator stages, and ring collectives.
+two-dimensional mesh with independent directed links. Decode supports serial
+execution and wave-level overlap of local computation with ring collectives.
 
 On x86-64 Linux (including WSL2 Ubuntu 22.04), install Git, a C++17 compiler,
 CMake 3.22+, Python 3 with pip, `protobuf-compiler` and `libprotobuf-dev`.
@@ -35,6 +35,45 @@ overhead, chunk forwarding and queueing. The original DeepStack baseline uses
 its own analytical collective selection.
 
 See [Project.md](Project.md) for validated configurations and experimental results.
+
+## Compute/communication overlap and profiling
+
+Run the same TP8, batch-8 workload twice to compare schedules. Both profiling
+switches also work independently and with the serial schedule.
+
+```bash
+python -m mosaic.cosim run --config examples/cosim/llama8b_overlap.json \
+  --overlap none --output results/bs8-serial
+python -m mosaic.cosim run --config examples/cosim/llama8b_overlap.json \
+  --overlap waves --perfetto --hotspots --hotspot-window-ns 1000 --output results/bs8-waves
+```
+
+`overlap` defaults to `none`. With `waves`, an eligible SWiGLU down-projection
+launches a ReduceScatter as soon as a group of complete output tiles supplies
+data to every TP rank. The next compute wave can run concurrently. The residual
+consumer waits for all waves. The model uses DeepStack's tile geometry, equal
+compute time per wave and zero additional cost for packing output by rank.
+RMSNorm can likewise issue an AllReduce for a group of tokens once their
+local hidden-dimension reductions are complete. Each reduced scalar belongs
+to exactly one wave.
+Local compute durations include DeepStack's DRAM estimate and stay fixed during
+overlap. Concurrent communication contends for mesh links. Shared SM/DRAM
+interference between compute and the communication engine is outside this model.
+Other stages retain their existing dependencies. `schedule.json` records the
+tile geometry, eligibility and applied wave count. The batch-1 example has no
+eligible stages.
+
+| Output | What to inspect |
+| --- | --- |
+| `summary.json`, `astra.json` | The summary uses the last-finishing rank (lowest rank on a tie). `communication_busy_ns` is the union of its communication intervals, `overlap_ns` is the intersection with compute, and `exposed_communication_ns` is the remainder. `communication_ns` is an alias for exposed communication. Compute + exposed communication + idle equals the rank finish time. `astra.json` includes every rank. |
+| `perfetto.json.gz` | Open the compressed file in [Perfetto UI](https://ui.perfetto.dev). Expand a die and search for `down_projection/wave` to see compute and communication on separate tracks. The mesh process shows each physical transmission, with queue wait, bytes and arrival time in its arguments. |
+| `link_hotspots.png`, `.csv`, `.json` | Each arrow is a directed physical link. Color is its whole-run average bandwidth utilization divided by the maximum across this run. Arrow labels show the absolute percentage of rated bandwidth. The plot also reports peak bandwidth and fixed-window utilization. |
+| `activity.json` | The shared source for both exports, with raw simulated timestamps in ns for every node and physical hop. Sub-nanosecond transmissions retain their bytes and appear as instants in Perfetto. |
+
+`deepstack_ms` reports DeepStack's analytical estimate for the requested mode.
+`deepstack_serial_ms` always reports its serial estimate. The ASTRA comparison
+uses `latency_ms`, which includes queueing, per-wave collective startup and
+dependencies.
 
 ## Upstream DeepStack documentation
 
