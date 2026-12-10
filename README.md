@@ -1,4 +1,42 @@
-# DeepStack
+# DeepStack–ASTRA-sim
+
+This fork models dense Llama decode on an array of 3D DRAM-stacked dies.
+DeepStack supplies the duration of local computation including DRAM service.
+ASTRA-sim executes the per-rank Chakra DAG and models contention on a row-first,
+two-dimensional mesh with independent directed links. The first experiment uses
+eight tensor-parallel ranks, serial operator stages, and ring collectives.
+
+On x86-64 Linux (including WSL2 Ubuntu 22.04), install Git, a C++17 compiler,
+CMake 3.22+, Python 3 with pip, `protobuf-compiler` and `libprotobuf-dev`.
+Point `DEEPSTACK_REFERENCE_ROOT` at a complete local checkout of the original
+[DeepStack artifact](https://github.com/tile-ai/DeepStack/tree/17e21bf54115e11b9e7c6edc0b2d1723d25d022b).
+The source distribution uses the separately installed, licensed reference models.
+
+```bash
+export DEEPSTACK_REFERENCE_ROOT=/absolute/path/to/DeepStack
+bash scripts/setup_cosim_env.sh
+bash integrations/astra/build.sh
+source ~/.cache/deepstack-astrasim/venv/bin/activate
+python -m mosaic.cosim run --config examples/cosim/llama8b.json --output results/8b
+python examples/cosim/experiment.py --output results/first-study
+python -m pytest
+```
+
+Use a fresh output directory for each invocation. The single-case command writes
+the model configuration, capacity decision, and CSV/JSON summary. Feasible runs
+also contain the DeepStack stages, per-rank ET files and readable dependencies,
+ASTRA inputs, logs and per-rank finish times. The study produces a comparison
+table and latency plot. The `bandwidth_gbyteps` configuration field is measured in
+decimal **gigabytes per second**. The default 100 GB/s and 10 ns per hop are
+experimental assumptions. Native ring operations use four equal chunks.
+The exporter records both logical per-rank input bytes and the aligned input
+size that permits whole-byte ring slices. Network time includes endpoint
+overhead, chunk forwarding and queueing. The original DeepStack baseline uses
+its own analytical collective selection.
+
+See [Project.md](Project.md) for validated configurations and experimental results.
+
+## Upstream DeepStack documentation
 
 <p align="center">
   <img src="docs/badges/acm-artifacts-available-v1.1.jpg" height="110" alt="ACM Artifacts Available">
