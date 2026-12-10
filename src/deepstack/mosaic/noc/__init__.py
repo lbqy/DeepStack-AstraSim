@@ -1,5 +1,8 @@
 
 from importlib import import_module as _import_module  # noqa: F401
+from .._reference_path import add_reference_directory
+
+add_reference_directory("noc", __path__)
 
 __all__ = []
 _SUBMODULES = ("traffic_matrix", "noc_topo", "energy_config", "noc_energy", "route_stats")

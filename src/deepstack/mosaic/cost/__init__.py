@@ -1,3 +1,7 @@
+from .._reference_path import add_reference_directory
+
+add_reference_directory("cost", __path__)
+
 from .energy import (
     ChipEnergyConfig,
     EnergyModel,

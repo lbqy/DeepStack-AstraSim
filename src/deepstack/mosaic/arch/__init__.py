@@ -1,4 +1,7 @@
 from importlib import import_module
+from .._reference_path import add_reference_directory
+
+add_reference_directory("arch", __path__)
 
 __all__ = [
     "stacked_gpu_base",
